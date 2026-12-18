@@ -216,8 +216,8 @@ while sleep 15; do
     tx_strikes=0
   else
     tx_strikes=$((tx_strikes + 1))
-    wlog "WARN: active client ping failed (strike ${tx_strikes}/2)"
-    if [ "$tx_strikes" -ge 2 ]; then
+    wlog "WARN: active client ping failed (strike ${tx_strikes}/3)"
+    if [ "$tx_strikes" -ge 3 ]; then
       do_recover "silent_client_tx_stall"
       continue
     fi
