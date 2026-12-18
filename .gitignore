@@ -1,0 +1,16 @@
+# Logs & VM images
+*.log
+*.vdi
+*.vbox
+*.vbox-prev
+*.vbox-extpack
+*.tar.gz
+*.tar.zst
+
+# Local agent/internal docs
+CLAUDE.md
+AGENTS.md
+GEMINI.md
+.claude/
+.agents/
+reports/

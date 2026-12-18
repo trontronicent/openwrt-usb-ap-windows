@@ -1,0 +1,4 @@
+﻿090f404e9e5ad8aec57a4b7c69098acd77e135405fc22fe2ed31f1e8cbd240a0  rtw88_usb.ko.orig  (22448 bytes)
+a7946c24deefd61a717673b4afac78b89f4268eaa1ab8513fd5c28f9a5a4a5d2  rtw88_usb.ko.patched  (22480 bytes)
+89bdca32ebbece7bb223feebe7446635c0d31f1c88f6f6866f97e3c7f772814a  rtw88_usb.ko.patched2  (23080 bytes)
+98ef93b6060ef5058e5a9538b4c704b6998521837e34935a50e252b277b30b14  rtw88_usb.ko.patched3  (26504 bytes)
