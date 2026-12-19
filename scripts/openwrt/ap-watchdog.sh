@@ -128,6 +128,7 @@ do_recover() {
 
 ensure_usb_power
 ensure_socat
+pgrep -f ap-qlog.sh >/dev/null || setsid /usr/sbin/ap-qlog.sh >/dev/null 2>&1 </dev/null &
 wlog "watchdog started (pid=$$)"
 
 last_rsvd=$(dmesg | grep -c "failed to download drv rsvd page")
@@ -140,6 +141,7 @@ gw_strikes=0
 while sleep 15; do
   ensure_usb_power
   ensure_socat
+  pgrep -f ap-qlog.sh >/dev/null || setsid /usr/sbin/ap-qlog.sh >/dev/null 2>&1 </dev/null &
 
   uptime_s=$(cut -d. -f1 /proc/uptime)
   [ "$uptime_s" -lt 45 ] && continue
@@ -217,6 +219,7 @@ while sleep 15; do
   else
     tx_strikes=$((tx_strikes + 1))
     wlog "WARN: active client ping failed (strike ${tx_strikes}/3)"
+    /usr/sbin/ap-diag.sh "$tx_strikes"
     if [ "$tx_strikes" -ge 3 ]; then
       do_recover "silent_client_tx_stall"
       continue

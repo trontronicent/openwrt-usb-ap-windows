@@ -61,7 +61,7 @@ flowchart LR
 | `patches/rtl/` | Upstream and OpenWrt `rtw88` kernel patches (`001` through `004`) for OpenWrt `25.12.6` (`backports-6.18.55`). |
 | `binaries/kmod-rtw88-usb/6.12.112/` | Pre-built stripped `rtw88_usb.ko` builds (`orig`, `patched`, `patched2`, `patched3`) for `x86_64` kernel `6.12.112` + `SHA256SUMS.txt`. |
 | `scripts/windows/` | Windows host automation: `start-ap.ps1`, `install-autostart.ps1`, `disable-all-usb-suspend.ps1`, and `corsair-diag.ps1`. |
-| `scripts/openwrt/` | Guest scripts installed on OpenWrt: `ap-watchdog.sh` (`/usr/sbin/`) and `rc.local` (`/etc/`). |
+| `scripts/openwrt/` | Guest scripts installed on OpenWrt: `ap-watchdog.sh` (`/usr/sbin/`) and `rc.local` (`/etc/`). Diagnostics: `ap-qlog.sh` (`/usr/sbin/`, started by the watchdog) samples WiFi queue lengths every 3 s into `/tmp/ap-qlog.txt`; `ap-diag.sh` (`/usr/sbin/`) is called on every failed client ping and writes a station and queue snapshot plus the recent queue history to `/root/ap-diag.log`. |
 | `scripts/tools/` | Host-side utilities: `openwrt-stats.py` (one-shot serial console telemetry) and `deploy-rtw88-ko.py` (HTTP + SHA-256 kernel module deployer). |
 
 ---
