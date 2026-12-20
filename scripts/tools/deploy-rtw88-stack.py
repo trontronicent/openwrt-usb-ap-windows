@@ -21,7 +21,7 @@ from pathlib import Path
 
 KDIR = "/lib/modules/6.12.112"
 MODULES = ["rtw88_core", "rtw88_usb", "rtw88_8822b", "rtw88_8822bu"]
-DEFAULT_DIR = Path(__file__).resolve().parents[2] / "binaries" / "kmod-rtw88-usb" / "6.12.112" / "p008"
+DEFAULT_DIR = Path(__file__).resolve().parents[2] / "binaries" / "kmod-rtw88-usb" / "6.12.112" / "p011"
 
 
 def send_cmd(sock: socket.socket, cmd: str, timeout: float = 45.0) -> str:
@@ -50,11 +50,15 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("module_dir", nargs="?", type=Path, default=DEFAULT_DIR)
     p.add_argument("--disable-tx-ampdu", choices=["0", "1"], default="0")
-    p.add_argument("--beacon-update-delay-ms", type=int, default=0)
-    p.add_argument("--beacon-update-tim-only", choices=["0", "1"], default="0")
+    p.add_argument("--beacon-update-delay-ms", type=int, default=100)
+    p.add_argument("--beacon-update-tim-only", choices=["0", "1"], default="1")
     p.add_argument("--stall-ms", type=int, default=2000)
-    p.add_argument("--stall-recover-ms", type=int, default=0,
+    p.add_argument("--stall-recover-ms", type=int, default=1000,
                    help="patch 008: recover a bulk OUT pipe whose oldest URB is older than this, 0 = off")
+    p.add_argument("--ps-guard-ms", type=int, default=60000,
+                   help="p009+: watch the TX pipes closely this long after a client enters power save (0 = off)")
+    p.add_argument("--ps-guard-recover-ms", type=int, default=400,
+                   help="p009+: inside that window recover a pipe whose oldest URB is older than this")
     p.add_argument("--serial-host", default="127.0.0.1")
     p.add_argument("--serial-port", type=int, default=2323)
     p.add_argument("--nat-host-ip", default="10.0.3.2")
@@ -70,6 +74,8 @@ def main() -> int:
     usb_opts = f"switch_usb_mode=0 stall_ms={a.stall_ms}"
     if a.stall_recover_ms:
         usb_opts += f" stall_recover_ms={a.stall_recover_ms}"
+    if a.ps_guard_ms:
+        usb_opts += f" ps_guard_ms={a.ps_guard_ms} ps_guard_recover_ms={a.ps_guard_recover_ms}"
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
@@ -147,7 +153,7 @@ grep -H . /sys/module/rtw88_core/parameters/* /sys/module/rtw88_usb/parameters/*
 cat /etc/modules.d/99-rtw88-ap
 iw dev | grep -E "Interface|channel"
 cat /sys/kernel/debug/rtw88_usb/stats
-dmesg | grep -iE "rtw88|usb 1-1" | tail -n 8
+dmesg | grep -iE "rtw88|usb [0-9]-1" | tail -n 8
 """
             print("Installing modules and reloading the rtw88 stack ...")
             print(send_cmd(sock, script, timeout=75.0)[-3000:])

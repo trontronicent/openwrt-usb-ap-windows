@@ -1,0 +1,513 @@
+From: OpenWrt-AP local debugging
+Subject: [PATCH] wifi: rtw88: track client power save and guard TX pipes
+
+Every TX stall seen with the per endpoint tracking started right when a
+client entered power save. rtw88 does not implement sta_notify, so the
+driver never knew about these transitions.
+
+Implement sta_notify for bookkeeping only: keep a bitmap of sleeping
+macids and the time of the last sleep transition. mac80211 still does
+all buffering itself. A small event ring records sleep and wake, TIM
+changes, beacon updates, suspected stalls and recoveries; it is dumped
+to the kernel log on every stall and recovery and readable at any time
+from debugfs rtw88_usb/events.
+
+Each data URB now also remembers the destination macids of its frames
+and the power save bitmap at submit time, shown in the per endpoint
+summary as m<macids>/s<sleeping>.
+
+ps_guard_ms (default 0, off) makes the stall monitor check the pipes
+every 200 ms for that long after a client went to sleep, and inside
+that window ps_guard_recover_ms (default 0, off) recovers a pipe whose
+oldest URB is older than that, before the normal stall_recover_ms
+limit. The recovery logs the pipe state and the events before it
+unlinks anything. Recoveries are now limited to one per 5 s per pipe.
+
+--- a/drivers/net/wireless/realtek/rtw88/main.h
++++ b/drivers/net/wireless/realtek/rtw88/main.h
+@@ -759,6 +759,25 @@
+ 
+ DECLARE_EWMA(rssi, 10, 16);
+ 
++#define RTW_EVT_NUM 64
++
++enum rtw_evt_type {
++	RTW_EVT_NONE,
++	RTW_EVT_SLEEP,		/* macid entered power save */
++	RTW_EVT_WAKE,		/* macid left power save */
++	RTW_EVT_TIM,		/* TIM bit of macid changed, arg = set */
++	RTW_EVT_BCN,		/* beacon update, macid = mode, arg = duration in 0.1 ms */
++	RTW_EVT_STALL,		/* TX stall suspected, arg = oldest URB age in ms */
++	RTW_EVT_RECOVER,	/* stuck pipe recovered, macid = ep, arg = 1 if ps guard */
++};
++
++struct rtw_evt {
++	u64 ns;
++	u8 type;
++	u8 macid;
++	u16 arg;
++};
++
+ struct rtw_sta_info {
+ 	struct rtw_dev *rtwdev;
+ 	struct ieee80211_sta *sta;
+@@ -2140,6 +2159,14 @@
+ 	u32 bcn_upd_max_us;
+ 	unsigned long bcn_upd_last;
+ 
++	/* client power save tracking and event ring (debugging aid) */
++	unsigned long sta_sleep_map;
++	unsigned long ps_last_sleep;
++	u32 ps_sleeps;
++	u32 ps_wakes;
++	atomic_t evt_idx;
++	struct rtw_evt evt[RTW_EVT_NUM];
++
+ 	u8 priv[] __aligned(sizeof(void *));
+ };
+ 
+@@ -2286,4 +2313,68 @@
+ void rtw_core_enable_beacon(struct rtw_dev *rtwdev, bool enable);
+ void rtw_set_ampdu_factor(struct rtw_dev *rtwdev, struct ieee80211_vif *vif,
+ 			  struct ieee80211_bss_conf *bss_conf);
++
++/* lockless; a reader racing a writer may see one torn entry, fine for debugging */
++static inline void rtw_evt_log(struct rtw_dev *rtwdev, u8 type, u8 macid, u16 arg)
++{
++	unsigned int i = (unsigned int)atomic_inc_return(&rtwdev->evt_idx) % RTW_EVT_NUM;
++	struct rtw_evt *e = &rtwdev->evt[i];
++
++	e->type = type;
++	e->macid = macid;
++	e->arg = arg;
++	WRITE_ONCE(e->ns, ktime_get_ns());
++}
++
++/* Format the events of the last @window_ms as "-<ms before now>:<code>" items,
++ * oldest first. Codes: S/W<macid> sleep/wake, T<macid>+/- TIM set/clear,
++ * B<ms><t|f|x> beacon update (tim only, full, failed), X<ms> stall suspected
++ * with oldest URB age, R<ep>[g] recovery (g = ps guard).
++ */
++static inline int rtw_evt_format(struct rtw_dev *rtwdev, char *buf, size_t size,
++				 unsigned int window_ms)
++{
++	unsigned int idx = (unsigned int)atomic_read(&rtwdev->evt_idx);
++	u64 now = ktime_get_ns();
++	int k, first = 0, n = 0;
++
++	buf[0] = 0;
++	for (k = RTW_EVT_NUM - 1; k >= 0; k--) {
++		const struct rtw_evt *e = &rtwdev->evt[(idx - k) % RTW_EVT_NUM];
++		u64 ns = READ_ONCE(e->ns);
++		unsigned int ago;
++
++		if (!ns || e->type == RTW_EVT_NONE || ns > now)
++			continue;
++		ago = div_u64(now - ns, NSEC_PER_MSEC);
++		if (ago > window_ms)
++			continue;
++		if (!first++)
++			n += scnprintf(buf + n, size - n, "-%u:", ago);
++		else
++			n += scnprintf(buf + n, size - n, " -%u:", ago);
++		switch (e->type) {
++		case RTW_EVT_SLEEP:
++			n += scnprintf(buf + n, size - n, "S%u", e->macid);
++			break;
++		case RTW_EVT_WAKE:
++			n += scnprintf(buf + n, size - n, "W%u", e->macid);
++			break;
++		case RTW_EVT_TIM:
++			n += scnprintf(buf + n, size - n, "T%u%c", e->macid, e->arg ? '+' : '-');
++			break;
++		case RTW_EVT_BCN:
++			n += scnprintf(buf + n, size - n, "B%u.%u%c", e->arg / 10, e->arg % 10,
++				       e->macid == 0 ? 't' : e->macid == 1 ? 'f' : 'x');
++			break;
++		case RTW_EVT_STALL:
++			n += scnprintf(buf + n, size - n, "X%u", e->arg);
++			break;
++		case RTW_EVT_RECOVER:
++			n += scnprintf(buf + n, size - n, "R%02x%s", e->macid, e->arg ? "g" : "");
++			break;
++		}
++	}
++	return n;
++}
+ #endif
+--- a/drivers/net/wireless/realtek/rtw88/mac80211.c
++++ b/drivers/net/wireless/realtek/rtw88/mac80211.c
+@@ -532,12 +532,38 @@
+ 
+ 	mutex_lock(&rtwdev->mutex);
+ 	rtw_fw_beacon_filter_config(rtwdev, false, vif);
++	clear_bit(((struct rtw_sta_info *)sta->drv_priv)->mac_id, &rtwdev->sta_sleep_map);
+ 	rtw_sta_remove(rtwdev, sta, true);
+ 	mutex_unlock(&rtwdev->mutex);
+ 
+ 	return 0;
+ }
+ 
++/* Only bookkeeping: mac80211 still buffers frames for sleeping clients
++ * itself. The USB stall monitor watches the pipes more closely right after a
++ * client went to sleep (see ps_guard_ms in rtw88_usb).
++ */
++static void rtw_ops_sta_notify(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++			       enum sta_notify_cmd cmd, struct ieee80211_sta *sta)
++{
++	struct rtw_dev *rtwdev = hw->priv;
++	struct rtw_sta_info *si = (struct rtw_sta_info *)sta->drv_priv;
++
++	if (si->mac_id >= BITS_PER_LONG)
++		return;
++
++	if (cmd == STA_NOTIFY_SLEEP) {
++		set_bit(si->mac_id, &rtwdev->sta_sleep_map);
++		rtwdev->ps_sleeps++;
++		WRITE_ONCE(rtwdev->ps_last_sleep, jiffies);
++		rtw_evt_log(rtwdev, RTW_EVT_SLEEP, si->mac_id, 0);
++	} else if (cmd == STA_NOTIFY_AWAKE) {
++		clear_bit(si->mac_id, &rtwdev->sta_sleep_map);
++		rtwdev->ps_wakes++;
++		rtw_evt_log(rtwdev, RTW_EVT_WAKE, si->mac_id, 0);
++	}
++}
++
+ static unsigned int rtw_beacon_update_delay_ms;
+ module_param_named(beacon_update_delay_ms, rtw_beacon_update_delay_ms, uint, 0644);
+ MODULE_PARM_DESC(beacon_update_delay_ms,
+@@ -549,6 +575,9 @@
+ 	struct rtw_dev *rtwdev = hw->priv;
+ 
+ 	atomic_inc(&rtwdev->set_tim_calls);
++	if (sta)
++		rtw_evt_log(rtwdev, RTW_EVT_TIM,
++			    ((struct rtw_sta_info *)sta->drv_priv)->mac_id, set);
+ 	/* an already pending update is not moved, so TIM changes inside the
+ 	 * window share one reserved page download
+ 	 */
+@@ -975,6 +1004,7 @@
+ 	.sta_add		= rtw_ops_sta_add,
+ 	.sta_remove		= rtw_ops_sta_remove,
+ 	.set_tim		= rtw_ops_set_tim,
++	.sta_notify		= rtw_ops_sta_notify,
+ 	.set_key		= rtw_ops_set_key,
+ 	.ampdu_action		= rtw_ops_ampdu_action,
+ 	.can_aggregate_in_amsdu	= rtw_ops_can_aggregate_in_amsdu,
+--- a/drivers/net/wireless/realtek/rtw88/fw.c
++++ b/drivers/net/wireless/realtek/rtw88/fw.c
+@@ -1845,6 +1845,7 @@
+ 					      struct rtw_dev,
+ 					      update_beacon_work);
+ 	ktime_t start;
++	u8 mode = 0;
+ 	u32 us;
+ 	int ret;
+ 
+@@ -1857,10 +1858,14 @@
+ 		ret = rtw_fw_download_rsvd_page(rtwdev);
+ 		rtw_send_rsvd_page_h2c(rtwdev);
+ 		rtwdev->bcn_upd_full++;
+-		if (ret)
++		mode = 1;
++		if (ret) {
+ 			rtwdev->bcn_upd_fail++;
++			mode = 2;
++		}
+ 	}
+ 	us = ktime_us_delta(ktime_get(), start);
++	rtw_evt_log(rtwdev, RTW_EVT_BCN, mode, min_t(u32, us / 100, U16_MAX));
+ 	rtwdev->bcn_upd_last_us = us;
+ 	if (us > rtwdev->bcn_upd_max_us)
+ 		rtwdev->bcn_upd_max_us = us;
+--- a/drivers/net/wireless/realtek/rtw88/usb.h
++++ b/drivers/net/wireless/realtek/rtw88/usb.h
+@@ -113,6 +113,9 @@
+ 	unsigned long tx_recover_last[RTW_USB_EP_MAX];
+ 	bool tx_recovering;
+ 	u32 tx_recoveries;
++	u32 tx_guard_recoveries;
++	unsigned long stall_last_full;
++	bool stall_fast;
+ };
+ 
+ static inline struct rtw_usb_tx_data *rtw_usb_get_tx_data(struct sk_buff *skb)
+--- a/drivers/net/wireless/realtek/rtw88/usb.c
++++ b/drivers/net/wireless/realtek/rtw88/usb.c
+@@ -34,9 +34,21 @@
+ MODULE_PARM_DESC(stall_recover_ms,
+ 		 "Unlink the TX URBs of a bulk OUT endpoint and clear its halt once its oldest URB is older than this many ms, 0 disables (default: 0)");
+ 
++static unsigned int rtw_usb_ps_guard_ms;
++module_param_named(ps_guard_ms, rtw_usb_ps_guard_ms, uint, 0644);
++MODULE_PARM_DESC(ps_guard_ms,
++		 "After a client enters power save, check the TX pipes every 200 ms for this many ms, 0 disables (default: 0)");
++
++static unsigned int rtw_usb_ps_guard_recover_ms;
++module_param_named(ps_guard_recover_ms, rtw_usb_ps_guard_recover_ms, uint, 0644);
++MODULE_PARM_DESC(ps_guard_recover_ms,
++		 "Inside the ps_guard_ms window recover a pipe whose oldest URB is older than this many ms, 0 disables (default: 0)");
++
+ struct rtw_usb_txcb {
+ 	struct rtw_dev *rtwdev;
+ 	struct sk_buff_head tx_ack_queue;
++	u32 macids;		/* bit per destination macid of the aggregated frames */
++	u32 sleep_at_submit;	/* client power save bitmap when the URB was submitted */
+ 	unsigned long submitted;
+ 	u32 len;
+ 	u8 ep;
+@@ -436,6 +448,7 @@
+ 	if (!urb)
+ 		return -ENOMEM;
+ 
++	txcb->sleep_at_submit = (u32)READ_ONCE(rtwdev->sta_sleep_map);
+ 	txcb->ep = ep;
+ 	txcb->qsel = qsel;
+ 	txcb->len = skb->len;
+@@ -504,6 +517,13 @@
+ 	return ret;
+ }
+ 
++static u32 rtw_usb_skb_macid_bit(struct sk_buff *skb)
++{
++	struct rtw_tx_desc *desc = (struct rtw_tx_desc *)skb->data;
++
++	return BIT(le32_get_bits(desc->w1, RTW_TX_DESC_W1_MACID) & 31);
++}
++
+ static bool rtw_usb_tx_agg_skb(struct rtw_usb *rtwusb, struct sk_buff_head *list)
+ {
+ 	struct rtw_dev *rtwdev = rtwusb->rtwdev;
+@@ -524,6 +544,7 @@
+ 		return false;
+ 
+ 	txcb->rtwdev = rtwdev;
++	txcb->macids = 0;
+ 	skb_queue_head_init(&txcb->tx_ack_queue);
+ 
+ 	skb_iter = skb_dequeue(list);
+@@ -543,6 +564,7 @@
+ 		unsigned long flags;
+ 
+ 		skb_put(skb_head, align_next);
++		txcb->macids |= rtw_usb_skb_macid_bit(skb_iter);
+ 		skb_put_data(skb_head, skb_iter->data, skb_iter->len);
+ 
+ 		align_next = ALIGN(skb_iter->len, 8) - skb_iter->len;
+@@ -568,6 +590,8 @@
+ 		rtw_usb_fill_tx_checksum(rtwusb, skb_head, agg_num);
+ 
+ queue:
++	if (!agg_num)
++		txcb->macids = rtw_usb_skb_macid_bit(skb_head);
+ 	skb_queue_tail(&txcb->tx_ack_queue, skb_head);
+ 	tx_desc = (struct rtw_tx_desc *)skb_head->data;
+ 	qsel = le32_get_bits(tx_desc->w1, RTW_TX_DESC_W1_QSEL);
+@@ -630,7 +654,8 @@
+ 
+ /* age in ms of the oldest pending data URB on @ep, 0 if none */
+ static unsigned int rtw_usb_ep_oldest(struct rtw_usb *rtwusb, int ep,
+-				      u32 *len, u8 *qsel, u8 *agg)
++				      u32 *len, u8 *qsel, u8 *agg, u32 *macids,
++				      u32 *slp)
+ {
+ 	struct usb_anchor *anchor = &rtwusb->tx_anchor[ep];
+ 	struct rtw_usb_txcb *txcb;
+@@ -646,6 +671,8 @@
+ 		*len = txcb->len;
+ 		*qsel = txcb->qsel;
+ 		*agg = txcb->agg_num;
++		*macids = txcb->macids;
++		*slp = txcb->sleep_at_submit;
+ 	}
+ 	spin_unlock_irqrestore(&anchor->lock, flags);
+ 
+@@ -658,30 +685,53 @@
+ 
+ 	buf[0] = 0;
+ 	for (ep = 0; ep < rtwusb->rtwdev->hci.bulkout_num; ep++) {
+-		u32 len = 0;
++		u32 len = 0, macids = 0, slp = 0;
+ 		u8 qsel = 0, agg = 0;
+-		unsigned int age = rtw_usb_ep_oldest(rtwusb, ep, &len, &qsel, &agg);
++		unsigned int age = rtw_usb_ep_oldest(rtwusb, ep, &len, &qsel, &agg,
++						     &macids, &slp);
+ 
+-		n += scnprintf(buf + n, size - n, "%s%02x:%d/%ums/q%u/l%u/a%u",
++		n += scnprintf(buf + n, size - n, "%s%02x:%d/%ums/q%u/l%u/a%u/m%x/s%x",
+ 			       ep ? "," : "", rtwusb->out_ep[ep],
+ 			       atomic_read(&rtwusb->tx_ep_inflight[ep]), age,
+-			       qsel, len, agg);
++			       qsel, len, agg, macids, slp);
+ 	}
+ }
+ 
++static void rtw_usb_dump_events(struct rtw_usb *rtwusb, const char *why)
++{
++	struct rtw_dev *rtwdev = rtwusb->rtwdev;
++	char *buf = kmalloc(1024, GFP_KERNEL);
++
++	if (!buf)
++		return;
++	rtw_evt_format(rtwdev, buf, 1024, 15000);
++	rtw_warn(rtwdev, "%s events (ms ago): %s | sleep=%lx\n", why, buf,
++		 READ_ONCE(rtwdev->sta_sleep_map));
++	kfree(buf);
++}
++
+ /* Take back every pending data URB of a stuck bulk OUT pipe and reset the
+  * pipe. Unlinking is asynchronous and the wait is bounded, so a host
+  * controller that never gives the URBs back cannot hang this work or a
+  * later rmmod.
+  */
+-static void rtw_usb_tx_recover(struct rtw_usb *rtwusb, int ep, unsigned int age)
++static void rtw_usb_tx_recover(struct rtw_usb *rtwusb, int ep, unsigned int age,
++			       bool guard)
+ {
+ 	struct rtw_dev *rtwdev = rtwusb->rtwdev;
+ 	struct usb_anchor *anchor = &rtwusb->tx_anchor[ep];
+ 	int pending = atomic_read(&rtwusb->tx_ep_inflight[ep]);
+ 	int halt = -EBUSY;
++	char epbuf[192];
+ 	bool empty;
+ 
++	/* log first, the unlink below destroys the evidence */
++	rtw_usb_ep_summary(rtwusb, epbuf, sizeof(epbuf));
++	rtw_warn(rtwdev, "TX pipe 0x%02x stuck%s: oldest URB %ums ep=%s\n",
++		 rtwusb->out_ep[ep], guard ? " after client sleep" : "", age, epbuf);
++	rtw_evt_log(rtwdev, RTW_EVT_RECOVER, rtwusb->out_ep[ep], guard);
++	rtw_usb_dump_events(rtwusb, guard ? "ps guard" : "recovery");
++
+ 	WRITE_ONCE(rtwusb->tx_recovering, true);
+ 	usb_unlink_anchored_urbs(anchor);
+ 	empty = usb_wait_anchor_empty_timeout(anchor, 1000);
+@@ -691,6 +741,8 @@
+ 	WRITE_ONCE(rtwusb->tx_recovering, false);
+ 
+ 	rtwusb->tx_recoveries++;
++	if (guard)
++		rtwusb->tx_guard_recoveries++;
+ 	rtwusb->tx_recover_last[ep] = jiffies;
+ 	rtw_warn(rtwdev,
+ 		 "TX stall recovery on ep 0x%02x: oldest URB %ums, unlinked %d URBs, drained=%d clear_halt=%d\n",
+@@ -699,22 +751,38 @@
+ 	queue_work(rtwusb->txwq, &rtwusb->tx_work);
+ }
+ 
++/* true while a client entered power save less than ps_guard_ms ago */
++static bool rtw_usb_ps_guard_active(struct rtw_usb *rtwusb)
++{
++	unsigned int win = READ_ONCE(rtw_usb_ps_guard_ms);
++	unsigned long last = READ_ONCE(rtwusb->rtwdev->ps_last_sleep);
++
++	return win && last && time_before(jiffies, last + msecs_to_jiffies(win));
++}
++
+ static void rtw_usb_tx_recover_check(struct rtw_usb *rtwusb)
+ {
+ 	unsigned int limit = READ_ONCE(rtw_usb_stall_recover_ms);
++	unsigned int glimit = READ_ONCE(rtw_usb_ps_guard_recover_ms);
++	bool guard = false;
+ 	int ep;
+ 
++	if (glimit && rtw_usb_ps_guard_active(rtwusb) && (!limit || glimit < limit)) {
++		limit = glimit;
++		guard = true;
++	}
+ 	if (!limit)
+ 		return;
+ 
+ 	for (ep = 0; ep < rtwusb->rtwdev->hci.bulkout_num; ep++) {
+-		u32 len;
++		u32 len, macids, slp;
+ 		u8 qsel, agg;
+-		unsigned int age = rtw_usb_ep_oldest(rtwusb, ep, &len, &qsel, &agg);
++		unsigned int age = rtw_usb_ep_oldest(rtwusb, ep, &len, &qsel, &agg,
++						     &macids, &slp);
+ 
+ 		if (age >= limit &&
+-		    time_after(jiffies, rtwusb->tx_recover_last[ep] + 10 * HZ))
+-			rtw_usb_tx_recover(rtwusb, ep, age);
++		    time_after(jiffies, rtwusb->tx_recover_last[ep] + 5 * HZ))
++			rtw_usb_tx_recover(rtwusb, ep, age, guard);
+ 	}
+ }
+ 
+@@ -746,6 +814,13 @@
+ 		goto out;
+ 	}
+ 
++	if (rtwusb->stall_fast &&
++	    time_before(jiffies, rtwusb->stall_last_full + HZ - HZ / 10)) {
++		rtw_usb_tx_recover_check(rtwusb);
++		goto out;
++	}
++	rtwusb->stall_last_full = jiffies;
++
+ 	sub = atomic_read(&rtwusb->tx_urb_submitted);
+ 	done = atomic_read(&rtwusb->tx_urb_done);
+ 	if (sub != done &&
+@@ -779,6 +854,10 @@
+ 			 skb_queue_len(&rtwusb->tx_queue[0]), skb_queue_len(&rtwusb->tx_queue[1]),
+ 			 skb_queue_len(&rtwusb->tx_queue[2]), skb_queue_len(&rtwusb->tx_queue[3]),
+ 			 skb_queue_len(&rtwdev->tx_report.queue));
++		rtw_evt_log(rtwdev, RTW_EVT_STALL, 0,
++			    min_t(u32, jiffies_to_msecs(jiffies - READ_ONCE(rtwusb->tx_last_done)),
++				  U16_MAX));
++		rtw_usb_dump_events(rtwusb, "stall");
+ 	} else if (!kind && rtwusb->stall_kind) {
+ 		rtw_warn(rtwdev, "TX stall (%s) cleared after %ums\n", rtwusb->stall_kind,
+ 			 jiffies_to_msecs(jiffies - rtwusb->stall_since));
+@@ -788,7 +867,9 @@
+ 	rtw_usb_tx_recover_check(rtwusb);
+ 
+ out:
+-	schedule_delayed_work(&rtwusb->stall_work, HZ);
++	rtwusb->stall_fast = rtw_usb_ps_guard_active(rtwusb);
++	schedule_delayed_work(&rtwusb->stall_work,
++			      rtwusb->stall_fast ? msecs_to_jiffies(200) : HZ);
+ }
+ 
+ static int rtw_usb_dbg_stats_show(struct seq_file *m, void *v)
+@@ -822,6 +903,11 @@
+ 		rtw_usb_ep_summary(rtwusb, epbuf, sizeof(epbuf));
+ 		seq_printf(m, " ep=%s recov=%u", epbuf, rtwusb->tx_recoveries);
+ 	}
++	seq_printf(m, " guard_recov=%u sleep=%lx ps=%u/%u ps_last=%ums",
++		   rtwusb->tx_guard_recoveries, READ_ONCE(rtwdev->sta_sleep_map),
++		   rtwdev->ps_sleeps, rtwdev->ps_wakes,
++		   rtwdev->ps_last_sleep ?
++		   jiffies_to_msecs(jiffies - READ_ONCE(rtwdev->ps_last_sleep)) : 0);
+ 	seq_printf(m, " frozen=%ums stall=%s events=%u", rtwusb->chip_frozen_ms,
+ 		   rtwusb->stall_kind ? rtwusb->stall_kind : "no", rtwusb->stall_events);
+ 	seq_printf(m, " set_tim=%d bcn_full=%u bcn_tim=%u bcn_fail=%u bcn_last=%ums bcn_us=%u/%u\n",
+@@ -834,6 +920,20 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(rtw_usb_dbg_stats);
+ 
++static int rtw_usb_dbg_events_show(struct seq_file *m, void *v)
++{
++	struct rtw_usb *rtwusb = m->private;
++	char *buf = kmalloc(1024, GFP_KERNEL);
++
++	if (!buf)
++		return -ENOMEM;
++	rtw_evt_format(rtwusb->rtwdev, buf, 1024, 60000);
++	seq_printf(m, "%s\n", buf);
++	kfree(buf);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(rtw_usb_dbg_events);
++
+ static void rtw_usb_tx_handler(struct work_struct *work)
+ {
+ 	struct rtw_usb *rtwusb = container_of(work, struct rtw_usb, tx_work);
+@@ -1752,6 +1852,8 @@
+ 	rtwusb->dbg_dir = debugfs_create_dir("rtw88_usb", NULL);
+ 	debugfs_create_file("stats", 0444, rtwusb->dbg_dir, rtwusb,
+ 			    &rtw_usb_dbg_stats_fops);
++	debugfs_create_file("events", 0444, rtwusb->dbg_dir, rtwusb,
++			    &rtw_usb_dbg_events_fops);
+ 	schedule_delayed_work(&rtwusb->stall_work, HZ);
+ 
+ 	return 0;

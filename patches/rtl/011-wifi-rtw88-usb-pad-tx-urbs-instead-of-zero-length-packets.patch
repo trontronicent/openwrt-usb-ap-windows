@@ -1,0 +1,130 @@
+From: OpenWrt-AP local debugging
+Subject: [PATCH] wifi: rtw88: usb: pad TX URBs instead of sending zero length packets
+
+A bulk OUT URB whose length is a multiple of the max packet size is
+followed by a zero length packet. Every such URB lined up with a sticky
+TXDMA_STATUS error, and a pipe was seen stuck on an URB whose data had
+been fully sent, waiting only for the end of the transfer.
+
+Do what the Realtek vendor driver does: when an URB would end on the
+boundary, move the payload of its first frame 8 bytes back and mark the
+gap in PKT_OFFSET of that descriptor, so the chip skips it. Frames
+behind it keep their 8 byte alignment. The TX completion skips the
+padding together with the descriptor.
+
+The new module parameter tx_pad_zlp turns this off at runtime, and
+debugfs counts padded URBs and the ones that had no room for it.
+
+--- a/drivers/net/wireless/realtek/rtw88/usb.h
++++ b/drivers/net/wireless/realtek/rtw88/usb.h
+@@ -125,6 +125,8 @@
+ 	u32 desc_bad_last;	/* skb len << 16 | descriptor length */
+ 	atomic_t tx_zlp;	/* URBs that end exactly on a max packet boundary */
+ 	atomic_t tx_short;	/* URBs completed without error but not fully sent */
++	atomic_t tx_pad;	/* URBs padded so they no longer end on a max packet boundary */
++	atomic_t tx_pad_fail;	/* URBs that needed padding but had no room for it */
+ 	atomic_t rx_c2h;
+ 	atomic_t rx_frames;
+ 	spinlock_t unl_lock;
+--- a/drivers/net/wireless/realtek/rtw88/usb.c
++++ b/drivers/net/wireless/realtek/rtw88/usb.c
+@@ -44,6 +44,13 @@
+ MODULE_PARM_DESC(ps_guard_recover_ms,
+ 		 "Inside the ps_guard_ms window recover a pipe whose oldest URB is older than this many ms, 0 disables (default: 0)");
+ 
++static bool rtw_usb_tx_pad_zlp = true;
++module_param_named(tx_pad_zlp, rtw_usb_tx_pad_zlp, bool, 0644);
++MODULE_PARM_DESC(tx_pad_zlp,
++		 "Pad TX URBs that would end on a max packet boundary by 8 bytes instead of sending a zero length packet (default: Y)");
++
++#define RTW_USB_PAD_SZ		8	/* one PKT_OFFSET unit */
++
+ struct rtw_usb_txcb {
+ 	struct rtw_dev *rtwdev;
+ 	struct sk_buff_head tx_ack_queue;
+@@ -389,7 +396,10 @@
+ 		info = IEEE80211_SKB_CB(skb);
+ 		tx_data = rtw_usb_get_tx_data(skb);
+ 
+-		skb_pull(skb, rtwdev->chip->tx_pkt_desc_sz);
++		/* skip the descriptor and the padding behind it, see rtw_usb_pad_zlp() */
++		skb_pull(skb, rtwdev->chip->tx_pkt_desc_sz +
++			 le32_get_bits(((struct rtw_tx_desc *)skb->data)->w1,
++				       RTW_TX_DESC_W1_PKT_OFFSET) * RTW_USB_PAD_SZ);
+ 
+ 		/* enqueue to wait for tx report */
+ 		if (info->flags & IEEE80211_TX_CTL_REQ_TX_STATUS) {
+@@ -556,6 +566,55 @@
+ 			 want, skb->len);
+ }
+ 
++/* A bulk OUT transfer that ends exactly on a max packet boundary needs a zero
++ * length packet behind it. Every such URB lined up with a sticky TXDMA_STATUS
++ * error, and a pipe was seen stuck on one whose data had been fully sent.
++ * Do what the Realtek driver does instead: move the payload of the first frame
++ * 8 bytes back, mark the gap in PKT_OFFSET of its descriptor so the chip skips
++ * it, and the transfer no longer ends on the boundary. Frames behind the first
++ * one keep their 8 byte alignment.
++ */
++static void rtw_usb_pad_zlp(struct rtw_usb *rtwusb, struct sk_buff *skb, u8 qsel)
++{
++	struct rtw_dev *rtwdev = rtwusb->rtwdev;
++	unsigned int desc_sz = rtwdev->chip->tx_pkt_desc_sz;
++	struct rtw_tx_pkt_info pkt_info = {};
++	int ep = qsel_to_ep(rtwusb, qsel);
++	struct rtw_tx_desc *desc;
++	unsigned int mps;
++	u8 *p;
++
++	if (ep < 0 || skb->len <= desc_sz)
++		return;
++	mps = usb_maxpacket(rtwusb->udev,
++			    usb_sndbulkpipe(rtwusb->udev, rtwusb->out_ep[ep]));
++	if (!mps || skb->len % mps)
++		return;
++	desc = (struct rtw_tx_desc *)skb->data;
++	if (le32_get_bits(desc->w1, RTW_TX_DESC_W1_PKT_OFFSET))
++		return;
++
++	if (skb_headroom(skb) >= RTW_USB_PAD_SZ) {
++		p = skb_push(skb, RTW_USB_PAD_SZ);
++		memmove(p, p + RTW_USB_PAD_SZ, desc_sz);
++	} else if (skb_tailroom(skb) >= RTW_USB_PAD_SZ) {
++		p = skb->data;
++		skb_put(skb, RTW_USB_PAD_SZ);
++		memmove(p + desc_sz + RTW_USB_PAD_SZ, p + desc_sz,
++			skb->len - RTW_USB_PAD_SZ - desc_sz);
++	} else {
++		atomic_inc(&rtwusb->tx_pad_fail);
++		return;
++	}
++	memset(p + desc_sz, 0, RTW_USB_PAD_SZ);
++
++	desc = (struct rtw_tx_desc *)p;
++	le32p_replace_bits(&desc->w1, 1, RTW_TX_DESC_W1_PKT_OFFSET);
++	pkt_info.pkt_offset = 1;
++	rtw_tx_fill_txdesc_checksum(rtwdev, &pkt_info, p);
++	atomic_inc(&rtwusb->tx_pad);
++}
++
+ static u32 rtw_usb_skb_macid_bit(struct sk_buff *skb)
+ {
+ 	struct rtw_tx_desc *desc = (struct rtw_tx_desc *)skb->data;
+@@ -637,6 +696,8 @@
+ 	skb_queue_tail(&txcb->tx_ack_queue, skb_head);
+ 	tx_desc = (struct rtw_tx_desc *)skb_head->data;
+ 	qsel = le32_get_bits(tx_desc->w1, RTW_TX_DESC_W1_QSEL);
++	if (rtw_usb_tx_pad_zlp)
++		rtw_usb_pad_zlp(rtwusb, skb_head, qsel);
+ 
+ 	ret = rtw_usb_write_port_tx(rtwdev, qsel, skb_head, txcb,
+ 				    agg_num ? agg_num : 1);
+@@ -1027,6 +1088,8 @@
+ 		   atomic_read(&rtwusb->desc_bad), atomic_read(&rtwusb->tx_zlp),
+ 		   atomic_read(&rtwusb->tx_short), atomic_read(&rtwusb->rx_c2h),
+ 		   atomic_read(&rtwusb->rx_frames));
++	seq_printf(m, " pad=%d/%d", atomic_read(&rtwusb->tx_pad),
++		   atomic_read(&rtwusb->tx_pad_fail));
+ 	seq_printf(m, " guard_recov=%u sleep=%lx ps=%u/%u ps_last=%ums",
+ 		   rtwusb->tx_guard_recoveries, READ_ONCE(rtwdev->sta_sleep_map),
+ 		   rtwdev->ps_sleeps, rtwdev->ps_wakes,

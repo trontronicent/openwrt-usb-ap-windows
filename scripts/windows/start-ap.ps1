@@ -34,5 +34,19 @@ if ($LASTEXITCODE -ne 0) {
     & $vbox registervm $vmFile 2>&1 | Out-File -FilePath $logFile -Append -Encoding utf8
 }
 
+# Optional USB controller choice in usb-controller.txt next to the VM ("ehci" or "xhci").
+# Applied here because modifyvm needs the VM powered off, which it is at boot.
+# EHCI (USB 2.0, with its OHCI companion, VirtualBox adds no EHCI without it) avoids the virtual xHCI, where TX URBs to the stick sometimes got stuck.
+$ctlFile = Join-Path $VmDir 'usb-controller.txt'
+if (Test-Path $ctlFile) {
+    $ctl = (Get-Content $ctlFile -TotalCount 1).Trim().ToLower()
+    if ($ctl -eq 'ehci' -or $ctl -eq 'xhci') {
+        $useEhci = if ($ctl -eq 'ehci') { 'on' } else { 'off' }
+        $useXhci = if ($ctl -eq 'xhci') { 'on' } else { 'off' }
+        "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] USB controller: $ctl" | Out-File -FilePath $logFile -Append -Encoding utf8
+        & $vbox modifyvm $VmName --usb-ohci=$useEhci --usb-ehci=$useEhci --usb-xhci=$useXhci 2>&1 | Out-File -FilePath $logFile -Append -Encoding utf8
+    }
+}
+
 & $vbox startvm $VmName --type headless 2>&1 | Out-File -FilePath $logFile -Append -Encoding utf8
 exit $LASTEXITCODE

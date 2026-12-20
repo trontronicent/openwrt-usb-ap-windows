@@ -1,0 +1,337 @@
+From: OpenWrt-AP local debugging
+Subject: [PATCH] wifi: rtw88: usb: collect evidence on driver, transport and firmware
+
+The TX stalls could come from the driver building bad aggregates, from
+the USB transport (including the VirtualBox passthrough) or from the
+chip and its firmware. Collect what tells these apart.
+
+TXDMA_STATUS keeps sticky error bits and was found set shortly after
+every driver load. Poll it on every stall monitor tick, write the bits
+back to clear them and log each occurrence in the event ring (D<hex>),
+so new errors can be lined up with stalls.
+
+Check every frame put into an URB: its descriptor length must match the
+frame length. Count URBs that end on a max packet boundary and need a
+zero length packet, and URBs that complete without error but short.
+
+When a stuck pipe is recovered, record how many unlinked URBs had been
+partly transferred and how many bytes of the oldest one the device had
+taken, which tells a device that stopped mid transfer from one that
+never saw it.
+
+Count firmware C2H messages and received data frames per second next to
+completed TX URBs. The last 8 seconds of these rates are logged with
+every stall and recovery: firmware messages that keep coming during a
+stall show the firmware alive.
+
+--- a/drivers/net/wireless/realtek/rtw88/main.h
++++ b/drivers/net/wireless/realtek/rtw88/main.h
+@@ -769,6 +769,7 @@
+ 	RTW_EVT_BCN,		/* beacon update, macid = mode, arg = duration in 0.1 ms */
+ 	RTW_EVT_STALL,		/* TX stall suspected, arg = oldest URB age in ms */
+ 	RTW_EVT_RECOVER,	/* stuck pipe recovered, macid = ep, arg = 1 if ps guard */
++	RTW_EVT_DMAERR,		/* TXDMA_STATUS error bits, macid = bits 23:16, arg = bits 15:0 */
+ };
+ 
+ struct rtw_evt {
+@@ -2329,7 +2330,8 @@
+ /* Format the events of the last @window_ms as "-<ms before now>:<code>" items,
+  * oldest first. Codes: S/W<macid> sleep/wake, T<macid>+/- TIM set/clear,
+  * B<ms><t|f|x> beacon update (tim only, full, failed), X<ms> stall suspected
+- * with oldest URB age, R<ep>[g] recovery (g = ps guard).
++ * with oldest URB age, R<ep>[g] recovery (g = ps guard), D<hex> TX DMA error
++ * bits seen (and cleared) in TXDMA_STATUS.
+  */
+ static inline int rtw_evt_format(struct rtw_dev *rtwdev, char *buf, size_t size,
+ 				 unsigned int window_ms)
+@@ -2373,6 +2375,9 @@
+ 		case RTW_EVT_RECOVER:
+ 			n += scnprintf(buf + n, size - n, "R%02x%s", e->macid, e->arg ? "g" : "");
+ 			break;
++		case RTW_EVT_DMAERR:
++			n += scnprintf(buf + n, size - n, "D%x", ((u32)e->macid << 16) | e->arg);
++			break;
+ 		}
+ 	}
+ 	return n;
+--- a/drivers/net/wireless/realtek/rtw88/usb.h
++++ b/drivers/net/wireless/realtek/rtw88/usb.h
+@@ -116,6 +116,31 @@
+ 	u32 tx_guard_recoveries;
+ 	unsigned long stall_last_full;
+ 	bool stall_fast;
++
++	/* driver, transport or firmware: evidence collected around stalls */
++	u32 dma_err_events;
++	u32 dma_err_last;
++	u32 dma_err_seen;	/* OR of every error bit seen */
++	atomic_t desc_bad;	/* frames whose descriptor length does not match */
++	u32 desc_bad_last;	/* skb len << 16 | descriptor length */
++	atomic_t tx_zlp;	/* URBs that end exactly on a max packet boundary */
++	atomic_t tx_short;	/* URBs completed without error but not fully sent */
++	atomic_t rx_c2h;
++	atomic_t rx_frames;
++	spinlock_t unl_lock;
++	u32 unl_n;
++	u32 unl_partial;
++	u32 unl_oldest_actual;
++	u32 unl_oldest_len;
++	int unl_oldest_status;
++	unsigned long unl_oldest_sub;
++	bool unl_have;
++#define RTW_USB_HIST 16
++	u16 hist_c2h[RTW_USB_HIST];
++	u16 hist_rx[RTW_USB_HIST];
++	u16 hist_txdone[RTW_USB_HIST];
++	u32 hist_prev[3];
++	unsigned int hist_idx;
+ };
+ 
+ static inline struct rtw_usb_tx_data *rtw_usb_get_tx_data(struct sk_buff *skb)
+--- a/drivers/net/wireless/realtek/rtw88/usb.c
++++ b/drivers/net/wireless/realtek/rtw88/usb.c
+@@ -358,6 +358,24 @@
+ 	if (urb->status) {
+ 		atomic_inc(&rtwusb->tx_urb_err);
+ 		WRITE_ONCE(rtwusb->tx_urb_last_err, urb->status);
++	} else if (urb->actual_length != urb->transfer_buffer_length) {
++		atomic_inc(&rtwusb->tx_short);
++	}
++	if (urb->status == -ECONNRESET || urb->status == -ENOENT) {
++		unsigned long flags;
++
++		spin_lock_irqsave(&rtwusb->unl_lock, flags);
++		rtwusb->unl_n++;
++		if (urb->actual_length)
++			rtwusb->unl_partial++;
++		if (!rtwusb->unl_have || time_before(txcb->submitted, rtwusb->unl_oldest_sub)) {
++			rtwusb->unl_have = true;
++			rtwusb->unl_oldest_sub = txcb->submitted;
++			rtwusb->unl_oldest_actual = urb->actual_length;
++			rtwusb->unl_oldest_len = urb->transfer_buffer_length;
++			rtwusb->unl_oldest_status = urb->status;
++		}
++		spin_unlock_irqrestore(&rtwusb->unl_lock, flags);
+ 	}
+ 
+ 	while (true) {
+@@ -459,6 +477,8 @@
+ 			  skb->data, skb->len, rtw_usb_write_port_tx_complete,
+ 			  txcb);
+ 	urb->transfer_flags |= URB_ZERO_PACKET;
++	if (skb->len && !(skb->len % usb_maxpacket(usbd, urb->pipe)))
++		atomic_inc(&rtwusb->tx_zlp);
+ 	usb_anchor_urb(urb, &rtwusb->tx_anchor[ep]);
+ 	atomic_inc(&rtwusb->tx_ep_inflight[ep]);
+ 	ret = usb_submit_urb(urb, GFP_ATOMIC);
+@@ -517,6 +537,25 @@
+ 	return ret;
+ }
+ 
++/* the chip finds frames inside an aggregate by the lengths in their
++ * descriptors, a mismatch would make it read garbage as the next descriptor
++ */
++static void rtw_usb_check_desc(struct rtw_usb *rtwusb, struct sk_buff *skb)
++{
++	struct rtw_tx_desc *desc = (struct rtw_tx_desc *)skb->data;
++	u32 want = le32_get_bits(desc->w0, RTW_TX_DESC_W0_OFFSET) +
++		   le32_get_bits(desc->w1, RTW_TX_DESC_W1_PKT_OFFSET) * 8 +
++		   le32_get_bits(desc->w0, RTW_TX_DESC_W0_TXPKTSIZE);
++
++	if (likely(want == skb->len))
++		return;
++	atomic_inc(&rtwusb->desc_bad);
++	WRITE_ONCE(rtwusb->desc_bad_last, (skb->len << 16) | (want & 0xffff));
++	if (net_ratelimit())
++		rtw_warn(rtwusb->rtwdev, "TX descriptor length %u does not match frame length %u\n",
++			 want, skb->len);
++}
++
+ static u32 rtw_usb_skb_macid_bit(struct sk_buff *skb)
+ {
+ 	struct rtw_tx_desc *desc = (struct rtw_tx_desc *)skb->data;
+@@ -565,6 +604,7 @@
+ 
+ 		skb_put(skb_head, align_next);
+ 		txcb->macids |= rtw_usb_skb_macid_bit(skb_iter);
++		rtw_usb_check_desc(rtwusb, skb_iter);
+ 		skb_put_data(skb_head, skb_iter->data, skb_iter->len);
+ 
+ 		align_next = ALIGN(skb_iter->len, 8) - skb_iter->len;
+@@ -590,8 +630,10 @@
+ 		rtw_usb_fill_tx_checksum(rtwusb, skb_head, agg_num);
+ 
+ queue:
+-	if (!agg_num)
++	if (!agg_num) {
+ 		txcb->macids = rtw_usb_skb_macid_bit(skb_head);
++		rtw_usb_check_desc(rtwusb, skb_head);
++	}
+ 	skb_queue_tail(&txcb->tx_ack_queue, skb_head);
+ 	tx_desc = (struct rtw_tx_desc *)skb_head->data;
+ 	qsel = le32_get_bits(tx_desc->w1, RTW_TX_DESC_W1_QSEL);
+@@ -697,6 +739,66 @@
+ 	}
+ }
+ 
++/* TXDMA_STATUS holds sticky error bits, cleared by writing them back. Poll
++ * and clear them so each new error shows up with its time in the event ring.
++ */
++static void rtw_usb_poll_dma_err(struct rtw_usb *rtwusb)
++{
++	struct rtw_dev *rtwdev = rtwusb->rtwdev;
++	u32 st = rtw_read32(rtwdev, REG_TXDMA_STATUS);
++
++	if (!st || st == 0xffffffff)
++		return;
++	rtw_write32(rtwdev, REG_TXDMA_STATUS, st);
++	rtwusb->dma_err_events++;
++	rtwusb->dma_err_last = st;
++	rtwusb->dma_err_seen |= st;
++	rtw_evt_log(rtwdev, RTW_EVT_DMAERR, (st >> 16) & 0xff, st & 0xffff);
++}
++
++/* per second rates of firmware messages, received frames and completed TX URBs */
++static void rtw_usb_hist_tick(struct rtw_usb *rtwusb)
++{
++	u32 now[3] = { atomic_read(&rtwusb->rx_c2h), atomic_read(&rtwusb->rx_frames),
++		       atomic_read(&rtwusb->tx_urb_done) };
++	unsigned int i = rtwusb->hist_idx++ % RTW_USB_HIST;
++
++	rtwusb->hist_c2h[i] = min_t(u32, now[0] - rtwusb->hist_prev[0], U16_MAX);
++	rtwusb->hist_rx[i] = min_t(u32, now[1] - rtwusb->hist_prev[1], U16_MAX);
++	rtwusb->hist_txdone[i] = min_t(u32, now[2] - rtwusb->hist_prev[2], U16_MAX);
++	memcpy(rtwusb->hist_prev, now, sizeof(now));
++}
++
++static int rtw_usb_hist_format(struct rtw_usb *rtwusb, char *buf, size_t size,
++			       unsigned int secs)
++{
++	const u16 *rows[3] = { rtwusb->hist_c2h, rtwusb->hist_rx, rtwusb->hist_txdone };
++	static const char * const names[3] = { "c2h/s", "rx/s", "txdone/s" };
++	unsigned int idx = rtwusb->hist_idx;
++	int r, k, n = 0;
++
++	secs = min_t(unsigned int, secs, min_t(unsigned int, idx, RTW_USB_HIST));
++	for (r = 0; r < 3; r++) {
++		n += scnprintf(buf + n, size - n, "%s%s=", r ? " " : "", names[r]);
++		for (k = secs; k >= 1; k--)
++			n += scnprintf(buf + n, size - n, "%s%u", k == secs ? "" : ",",
++				       rows[r][(idx - k) % RTW_USB_HIST]);
++	}
++	return n;
++}
++
++static void rtw_usb_dump_evidence(struct rtw_usb *rtwusb, const char *why)
++{
++	char hist[256];
++
++	rtw_usb_hist_format(rtwusb, hist, sizeof(hist), 8);
++	rtw_warn(rtwusb->rtwdev,
++		 "%s evidence: %s (oldest first) dma_err=%u last=0x%x seen=0x%x desc_bad=%d zlp=%d short=%d\n",
++		 why, hist, rtwusb->dma_err_events, rtwusb->dma_err_last,
++		 rtwusb->dma_err_seen, atomic_read(&rtwusb->desc_bad),
++		 atomic_read(&rtwusb->tx_zlp), atomic_read(&rtwusb->tx_short));
++}
++
+ static void rtw_usb_dump_events(struct rtw_usb *rtwusb, const char *why)
+ {
+ 	struct rtw_dev *rtwdev = rtwusb->rtwdev;
+@@ -708,6 +810,7 @@
+ 	rtw_warn(rtwdev, "%s events (ms ago): %s | sleep=%lx\n", why, buf,
+ 		 READ_ONCE(rtwdev->sta_sleep_map));
+ 	kfree(buf);
++	rtw_usb_dump_evidence(rtwusb, why);
+ }
+ 
+ /* Take back every pending data URB of a stuck bulk OUT pipe and reset the
+@@ -730,8 +833,15 @@
+ 	rtw_warn(rtwdev, "TX pipe 0x%02x stuck%s: oldest URB %ums ep=%s\n",
+ 		 rtwusb->out_ep[ep], guard ? " after client sleep" : "", age, epbuf);
+ 	rtw_evt_log(rtwdev, RTW_EVT_RECOVER, rtwusb->out_ep[ep], guard);
++	rtw_usb_poll_dma_err(rtwusb);
+ 	rtw_usb_dump_events(rtwusb, guard ? "ps guard" : "recovery");
+ 
++	spin_lock_irq(&rtwusb->unl_lock);
++	rtwusb->unl_n = 0;
++	rtwusb->unl_partial = 0;
++	rtwusb->unl_have = false;
++	spin_unlock_irq(&rtwusb->unl_lock);
++
+ 	WRITE_ONCE(rtwusb->tx_recovering, true);
+ 	usb_unlink_anchored_urbs(anchor);
+ 	empty = usb_wait_anchor_empty_timeout(anchor, 1000);
+@@ -747,6 +857,12 @@
+ 	rtw_warn(rtwdev,
+ 		 "TX stall recovery on ep 0x%02x: oldest URB %ums, unlinked %d URBs, drained=%d clear_halt=%d\n",
+ 		 rtwusb->out_ep[ep], age, pending, empty, halt);
++	spin_lock_irq(&rtwusb->unl_lock);
++	rtw_warn(rtwdev,
++		 "unlinked URBs on ep 0x%02x: %u returned, %u partly sent, oldest sent %u of %u bytes (status %d)\n",
++		 rtwusb->out_ep[ep], rtwusb->unl_n, rtwusb->unl_partial,
++		 rtwusb->unl_oldest_actual, rtwusb->unl_oldest_len, rtwusb->unl_oldest_status);
++	spin_unlock_irq(&rtwusb->unl_lock);
+ 
+ 	queue_work(rtwusb->txwq, &rtwusb->tx_work);
+ }
+@@ -816,10 +932,12 @@
+ 
+ 	if (rtwusb->stall_fast &&
+ 	    time_before(jiffies, rtwusb->stall_last_full + HZ - HZ / 10)) {
++		rtw_usb_poll_dma_err(rtwusb);
+ 		rtw_usb_tx_recover_check(rtwusb);
+ 		goto out;
+ 	}
+ 	rtwusb->stall_last_full = jiffies;
++	rtw_usb_hist_tick(rtwusb);
+ 
+ 	sub = atomic_read(&rtwusb->tx_urb_submitted);
+ 	done = atomic_read(&rtwusb->tx_urb_done);
+@@ -828,6 +946,7 @@
+ 		kind = "usb";
+ 
+ 	rtw_usb_read_chip_txstate(rtwdev, &st);
++	rtw_usb_poll_dma_err(rtwusb);
+ 	sig = rtw_usb_chip_sig(&st);
+ 	if (rtw_usb_chip_pages_held(&st) && sig == rtwusb->stall_prev_sig)
+ 		rtwusb->chip_frozen_ms += 1000;
+@@ -903,6 +1022,11 @@
+ 		rtw_usb_ep_summary(rtwusb, epbuf, sizeof(epbuf));
+ 		seq_printf(m, " ep=%s recov=%u", epbuf, rtwusb->tx_recoveries);
+ 	}
++	seq_printf(m, " dma_err=%u/0x%x/0x%x desc_bad=%d zlp=%d short=%d c2h=%d rx=%d",
++		   rtwusb->dma_err_events, rtwusb->dma_err_last, rtwusb->dma_err_seen,
++		   atomic_read(&rtwusb->desc_bad), atomic_read(&rtwusb->tx_zlp),
++		   atomic_read(&rtwusb->tx_short), atomic_read(&rtwusb->rx_c2h),
++		   atomic_read(&rtwusb->rx_frames));
+ 	seq_printf(m, " guard_recov=%u sleep=%lx ps=%u/%u ps_last=%ums",
+ 		   rtwusb->tx_guard_recoveries, READ_ONCE(rtwdev->sta_sleep_map),
+ 		   rtwdev->ps_sleeps, rtwdev->ps_wakes,
+@@ -929,6 +1053,8 @@
+ 		return -ENOMEM;
+ 	rtw_evt_format(rtwusb->rtwdev, buf, 1024, 60000);
+ 	seq_printf(m, "%s\n", buf);
++	rtw_usb_hist_format(rtwusb, buf, 1024, RTW_USB_HIST);
++	seq_printf(m, "%s\n", buf);
+ 	kfree(buf);
+ 	return 0;
+ }
+@@ -1168,8 +1294,10 @@
+ 			skb_put_data(skb, rx_desc, skb_len);
+ 
+ 			if (pkt_stat.is_c2h) {
++				atomic_inc(&rtwusb->rx_c2h);
+ 				rtw_fw_c2h_cmd_rx_irqsafe(rtwdev, pkt_offset, skb);
+ 			} else {
++				atomic_inc(&rtwusb->rx_frames);
+ 				skb_pull(skb, pkt_offset);
+ 				rtw_update_rx_freq_for_invalid(rtwdev, skb,
+ 							       &rx_status,
+@@ -1551,6 +1679,7 @@
+ 	INIT_WORK(&rtwusb->tx_work, rtw_usb_tx_handler);
+ 	INIT_DELAYED_WORK(&rtwusb->stall_work, rtw_usb_stall_work);
+ 	rtw_usb_init_tx_anchors(rtwusb);
++	spin_lock_init(&rtwusb->unl_lock);
+ 	rtwusb->tx_last_done = jiffies;
+ 
+ 	return 0;
