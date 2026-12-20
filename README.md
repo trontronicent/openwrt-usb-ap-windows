@@ -58,11 +58,11 @@ flowchart LR
 
 | Path | Description |
 | :--- | :--- |
-| `patches/rtl/` | Upstream and OpenWrt `rtw88` kernel patches (`001` through `004`) for OpenWrt `25.12.6` (`backports-6.18.55`). |
-| `binaries/kmod-rtw88-usb/6.12.112/` | Pre-built stripped `rtw88_usb.ko` builds (`orig`, `patched`, `patched2`, `patched3`) for `x86_64` kernel `6.12.112` + `SHA256SUMS.txt`. |
+| `patches/rtl/` | Upstream and OpenWrt `rtw88` kernel patches (`001` through `008`) for OpenWrt `25.12.6` (`backports-6.18.55`). |
+| `binaries/kmod-rtw88-usb/6.12.112/` | Pre-built stripped `rtw88_usb.ko` builds (`orig`, `patched`, `patched2`, `patched3`, `patched4`), `rtw88_core.ko.noampdu`, and in `p007/` and `p008/` matching four module sets (core, usb, 8822b, 8822bu) with patches `001` to `007` and `001` to `008`, for `x86_64` kernel `6.12.112` + `SHA256SUMS.txt`. |
 | `scripts/windows/` | Windows host automation: `start-ap.ps1`, `install-autostart.ps1`, `disable-all-usb-suspend.ps1`, and `corsair-diag.ps1`. |
 | `scripts/openwrt/` | Guest scripts installed on OpenWrt: `ap-watchdog.sh` (`/usr/sbin/`) and `rc.local` (`/etc/`). Diagnostics: `ap-qlog.sh` (`/usr/sbin/`, started by the watchdog) samples WiFi queue lengths every 3 s into `/tmp/ap-qlog.txt`; `ap-diag.sh` (`/usr/sbin/`) is called on every failed client ping and writes a station and queue snapshot plus the recent queue history to `/root/ap-diag.log`. |
-| `scripts/tools/` | Host-side utilities: `openwrt-stats.py` (one-shot serial console telemetry) and `deploy-rtw88-ko.py` (HTTP + SHA-256 kernel module deployer). |
+| `scripts/tools/` | Host-side utilities: `openwrt-stats.py` (one-shot serial console telemetry), `deploy-rtw88-ko.py` (HTTP + SHA-256 deployer for `rtw88_usb.ko` alone), `deploy-rtw88-stack.py` (deploys a matching core/usb/8822b/8822bu set with explicit module options and automatic rollback) and `push-openwrt-scripts.py` (installs the `scripts/openwrt/` helpers on the AP and verifies them by hash). |
 
 ---
 
@@ -168,9 +168,18 @@ Stock OpenWrt `25.12.6` (`backports-6.18.55`) suffers from two severe RTL8822BU 
 2. **Async Beacon Reserved-Page Race (`003`):**
    - `rtw_fw_write_data_rsvd_page()` polls `BCN_VALID` immediately after submitting an async USB URB, causing `error beacon valid` bursts. Patch `003` makes reserved-page downloads synchronous via `rtw_usb_write_port_sync()`.
 
+3. **Diagnostics and TIM driven beacon updates (`005` to `007`):**
+   - `005` adds the runtime writable `rtw88_core` parameter `disable_tx_ampdu`, used to rule TX aggregation in or out.
+   - `006` adds `/sys/kernel/debug/rtw88_usb/stats` (URB counters, driver TX queues, TX report queue, `TXPAUSE`, `TXPKT_EMPTY`, `TXDMA_STATUS`, `FIFOPAGE_INFO_1..5`) and a once per second stall monitor that logs `TX stall suspected (usb|chip)` when URBs stop completing or the chip holds TX pages without progress (`stall_ms`, default 2000, 0 disables). Failed URB submits are now logged instead of dropped silently.
+   - `007` targets the phone triggered stalls: every `set_tim` call (a power saving client gaining or losing buffered frames) rebuilt and downloaded all reserved pages plus the beacon and sent H2C, reprogramming `FIFOPAGE_CTRL_2`, `CR` and `BCN_CTRL` while data TX keeps flowing. `beacon_update_delay_ms` coalesces TIM changes within a window, `beacon_update_tim_only` rewrites only the beacon in place when it still fits. Both default off (stock behaviour). The stats line gains `set_tim`, `bcn_full`, `bcn_tim`, `bcn_fail`, `bcn_last` and `bcn_us` (last/max duration).
+   - `008` follows the finding that during the stalls data URBs stop completing while the chip is idle with every TX page free: aggregated data URBs are anchored per bulk OUT endpoint, the stats line and the stall message gain `ep=<addr>:<pending>/<oldest age>ms/q<qsel>/l<len>/a<aggregate count>` per endpoint plus `recov=`, and `stall_recover_ms` (default 0, off) unlinks the URBs of an endpoint whose oldest URB is older than that, clears the endpoint halt after a bounded wait and restarts TX (at most once per 10 s per endpoint, logged as `TX stall recovery on ep ...`).
+   - Patch `007` changes `struct rtw_dev`, so all four modules must come from the same build. Use `scripts/tools/deploy-rtw88-stack.py`.
+
+> **Never load `rtw88_usb` without `switch_usb_mode=0`.** A plain `modprobe` on the AP does not apply `/etc/modules.d`; the driver then switches the stick to USB 3 mode and it no longer enumerates behind the VirtualBox passthrough (`device descriptor read/8, error -32`). Recovery needs `pnputil /disable-device` and `/enable-device` on the host in an elevated shell. Both deploy scripts pass all options to `insmod` explicitly.
+
 #### Building `rtw88_usb.ko` from Source (OpenWrt 25.12.6 SDK)
 
-Copy all four patches from `patches/rtl/` into `<SDK>/package/feeds/base/mac80211/patches/rtl/` and run:
+Copy all patches from `patches/rtl/` into `<SDK>/package/feeds/base/mac80211/patches/rtl/` and run:
 ```bash
 cd <OPENWRT_25.12.6_SDK>
 make package/feeds/base/mac80211/clean V=s

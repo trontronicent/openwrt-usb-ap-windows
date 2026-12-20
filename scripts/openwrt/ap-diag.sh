@@ -18,6 +18,8 @@ done
 echo "aql_pending: $(cat $D/aql_pending 2>/dev/null | tr '\n' ' ')"
 echo "ps_buffered: $(cat $D/total_ps_buffered 2>/dev/null)  queues: $(cat $D/queues 2>/dev/null | tr '\n' ' ')"
 echo "phy aqm:"; cat $D/aqm 2>/dev/null
+echo "driver: $(cat /sys/kernel/debug/rtw88_usb/stats 2>/dev/null)"
+echo "stall monitor:"; dmesg | grep "TX stall" | tail -5
 echo "dmesg:"; dmesg | tail -15
 } >> "$OUT" 2>&1
 { echo "qlog history (3 s steps):"; if [ "$1" = 1 ]; then tail -n 40 /tmp/ap-qlog.txt; else tail -n 6 /tmp/ap-qlog.txt; fi; } >> "$OUT" 2>&1

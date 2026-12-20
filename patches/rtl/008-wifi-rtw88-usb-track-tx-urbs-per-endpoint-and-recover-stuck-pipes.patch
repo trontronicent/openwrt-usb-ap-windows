@@ -1,0 +1,298 @@
+From: OpenWrt-AP local debugging
+Subject: [PATCH] wifi: rtw88: usb: track TX URBs per endpoint and recover stuck pipes
+
+The stall monitor showed TX stalls in which data URBs stop completing
+while the chip itself is idle with all TX pages free, so the frames
+never reach the chip.
+
+Anchor every aggregated data URB on a per endpoint anchor and remember
+when it was submitted, its queue, length and aggregate count. The stats
+file and the stall message now list, per bulk OUT endpoint, the number
+of pending URBs and the age and shape of the oldest one.
+
+stall_recover_ms (default 0, off) lets the monitor take back the URBs
+of a pipe whose oldest URB is older than that: TX submission is paused,
+the anchored URBs are unlinked asynchronously, after a bounded wait for
+them to drain the endpoint halt is cleared, and TX is restarted. Each
+endpoint is recovered at most once per 10 s.
+
+--- a/drivers/net/wireless/realtek/rtw88/usb.h
++++ b/drivers/net/wireless/realtek/rtw88/usb.h
+@@ -106,6 +106,13 @@
+ 	const char *stall_kind;
+ 	unsigned long stall_since;
+ 	u32 stall_events;
++
++	/* per bulk OUT endpoint tracking of aggregated data URBs */
++	struct usb_anchor tx_anchor[RTW_USB_EP_MAX];
++	atomic_t tx_ep_inflight[RTW_USB_EP_MAX];
++	unsigned long tx_recover_last[RTW_USB_EP_MAX];
++	bool tx_recovering;
++	u32 tx_recoveries;
+ };
+ 
+ static inline struct rtw_usb_tx_data *rtw_usb_get_tx_data(struct sk_buff *skb)
+--- a/drivers/net/wireless/realtek/rtw88/usb.c
++++ b/drivers/net/wireless/realtek/rtw88/usb.c
+@@ -29,9 +29,19 @@
+ MODULE_PARM_DESC(stall_ms,
+ 		 "Log a suspected TX stall after this many ms without TX progress, 0 disables the monitor (default: 2000)");
+ 
++static unsigned int rtw_usb_stall_recover_ms;
++module_param_named(stall_recover_ms, rtw_usb_stall_recover_ms, uint, 0644);
++MODULE_PARM_DESC(stall_recover_ms,
++		 "Unlink the TX URBs of a bulk OUT endpoint and clear its halt once its oldest URB is older than this many ms, 0 disables (default: 0)");
++
+ struct rtw_usb_txcb {
+ 	struct rtw_dev *rtwdev;
+ 	struct sk_buff_head tx_ack_queue;
++	unsigned long submitted;
++	u32 len;
++	u8 ep;
++	u8 qsel;
++	u8 agg_num;
+ };
+ 
+ static void rtw_usb_fill_tx_checksum(struct rtw_usb *rtwusb,
+@@ -331,6 +341,7 @@
+ 	struct ieee80211_hw *hw = rtwdev->hw;
+ 
+ 	atomic_inc(&rtwusb->tx_urb_done);
++	atomic_dec(&rtwusb->tx_ep_inflight[txcb->ep]);
+ 	WRITE_ONCE(rtwusb->tx_last_done, jiffies);
+ 	if (urb->status) {
+ 		atomic_inc(&rtwusb->tx_urb_err);
+@@ -404,6 +415,50 @@
+ 	return ret;
+ }
+ 
++/* Aggregated data URBs are anchored per endpoint, so the stall monitor can
++ * see how old the oldest pending URB of each bulk OUT pipe is and can take
++ * back the URBs of a pipe that stopped completing.
++ */
++static int rtw_usb_write_port_tx(struct rtw_dev *rtwdev, u8 qsel,
++				 struct sk_buff *skb, struct rtw_usb_txcb *txcb,
++				 int agg_num)
++{
++	struct rtw_usb *rtwusb = rtw_get_usb_priv(rtwdev);
++	struct usb_device *usbd = rtwusb->udev;
++	int ep = qsel_to_ep(rtwusb, qsel);
++	struct urb *urb;
++	int ret;
++
++	if (ep < 0)
++		return ep;
++
++	urb = usb_alloc_urb(0, GFP_ATOMIC);
++	if (!urb)
++		return -ENOMEM;
++
++	txcb->ep = ep;
++	txcb->qsel = qsel;
++	txcb->len = skb->len;
++	txcb->agg_num = agg_num;
++	txcb->submitted = jiffies;
++
++	usb_fill_bulk_urb(urb, usbd, usb_sndbulkpipe(usbd, rtwusb->out_ep[ep]),
++			  skb->data, skb->len, rtw_usb_write_port_tx_complete,
++			  txcb);
++	urb->transfer_flags |= URB_ZERO_PACKET;
++	usb_anchor_urb(urb, &rtwusb->tx_anchor[ep]);
++	atomic_inc(&rtwusb->tx_ep_inflight[ep]);
++	ret = usb_submit_urb(urb, GFP_ATOMIC);
++	if (ret) {
++		atomic_dec(&rtwusb->tx_ep_inflight[ep]);
++		usb_unanchor_urb(urb);
++	}
++
++	usb_free_urb(urb);
++
++	return ret;
++}
++
+ static void rtw_usb_write_port_sync_complete(struct urb *urb)
+ {
+ 	complete(urb->context);
+@@ -517,8 +572,8 @@
+ 	tx_desc = (struct rtw_tx_desc *)skb_head->data;
+ 	qsel = le32_get_bits(tx_desc->w1, RTW_TX_DESC_W1_QSEL);
+ 
+-	ret = rtw_usb_write_port(rtwdev, qsel, skb_head,
+-				 rtw_usb_write_port_tx_complete, txcb);
++	ret = rtw_usb_write_port_tx(rtwdev, qsel, skb_head, txcb,
++				    agg_num ? agg_num : 1);
+ 	if (ret) {
+ 		atomic_inc(&rtwusb->tx_submit_fail);
+ 		if (net_ratelimit())
+@@ -573,6 +628,106 @@
+ 	return sig;
+ }
+ 
++/* age in ms of the oldest pending data URB on @ep, 0 if none */
++static unsigned int rtw_usb_ep_oldest(struct rtw_usb *rtwusb, int ep,
++				      u32 *len, u8 *qsel, u8 *agg)
++{
++	struct usb_anchor *anchor = &rtwusb->tx_anchor[ep];
++	struct rtw_usb_txcb *txcb;
++	unsigned int age = 0;
++	unsigned long flags;
++	struct urb *urb;
++
++	spin_lock_irqsave(&anchor->lock, flags);
++	urb = list_first_entry_or_null(&anchor->urb_list, struct urb, anchor_list);
++	if (urb) {
++		txcb = urb->context;
++		age = jiffies_to_msecs(jiffies - txcb->submitted);
++		*len = txcb->len;
++		*qsel = txcb->qsel;
++		*agg = txcb->agg_num;
++	}
++	spin_unlock_irqrestore(&anchor->lock, flags);
++
++	return age;
++}
++
++static void rtw_usb_ep_summary(struct rtw_usb *rtwusb, char *buf, size_t size)
++{
++	int ep, n = 0;
++
++	buf[0] = 0;
++	for (ep = 0; ep < rtwusb->rtwdev->hci.bulkout_num; ep++) {
++		u32 len = 0;
++		u8 qsel = 0, agg = 0;
++		unsigned int age = rtw_usb_ep_oldest(rtwusb, ep, &len, &qsel, &agg);
++
++		n += scnprintf(buf + n, size - n, "%s%02x:%d/%ums/q%u/l%u/a%u",
++			       ep ? "," : "", rtwusb->out_ep[ep],
++			       atomic_read(&rtwusb->tx_ep_inflight[ep]), age,
++			       qsel, len, agg);
++	}
++}
++
++/* Take back every pending data URB of a stuck bulk OUT pipe and reset the
++ * pipe. Unlinking is asynchronous and the wait is bounded, so a host
++ * controller that never gives the URBs back cannot hang this work or a
++ * later rmmod.
++ */
++static void rtw_usb_tx_recover(struct rtw_usb *rtwusb, int ep, unsigned int age)
++{
++	struct rtw_dev *rtwdev = rtwusb->rtwdev;
++	struct usb_anchor *anchor = &rtwusb->tx_anchor[ep];
++	int pending = atomic_read(&rtwusb->tx_ep_inflight[ep]);
++	int halt = -EBUSY;
++	bool empty;
++
++	WRITE_ONCE(rtwusb->tx_recovering, true);
++	usb_unlink_anchored_urbs(anchor);
++	empty = usb_wait_anchor_empty_timeout(anchor, 1000);
++	if (empty)
++		halt = usb_clear_halt(rtwusb->udev,
++				      usb_sndbulkpipe(rtwusb->udev, rtwusb->out_ep[ep]));
++	WRITE_ONCE(rtwusb->tx_recovering, false);
++
++	rtwusb->tx_recoveries++;
++	rtwusb->tx_recover_last[ep] = jiffies;
++	rtw_warn(rtwdev,
++		 "TX stall recovery on ep 0x%02x: oldest URB %ums, unlinked %d URBs, drained=%d clear_halt=%d\n",
++		 rtwusb->out_ep[ep], age, pending, empty, halt);
++
++	queue_work(rtwusb->txwq, &rtwusb->tx_work);
++}
++
++static void rtw_usb_tx_recover_check(struct rtw_usb *rtwusb)
++{
++	unsigned int limit = READ_ONCE(rtw_usb_stall_recover_ms);
++	int ep;
++
++	if (!limit)
++		return;
++
++	for (ep = 0; ep < rtwusb->rtwdev->hci.bulkout_num; ep++) {
++		u32 len;
++		u8 qsel, agg;
++		unsigned int age = rtw_usb_ep_oldest(rtwusb, ep, &len, &qsel, &agg);
++
++		if (age >= limit &&
++		    time_after(jiffies, rtwusb->tx_recover_last[ep] + 10 * HZ))
++			rtw_usb_tx_recover(rtwusb, ep, age);
++	}
++}
++
++static void rtw_usb_init_tx_anchors(struct rtw_usb *rtwusb)
++{
++	int i;
++
++	for (i = 0; i < RTW_USB_EP_MAX; i++) {
++		init_usb_anchor(&rtwusb->tx_anchor[i]);
++		atomic_set(&rtwusb->tx_ep_inflight[i], 0);
++	}
++}
++
+ static void rtw_usb_stall_work(struct work_struct *work)
+ {
+ 	struct rtw_usb *rtwusb = container_of(to_delayed_work(work),
+@@ -581,6 +736,7 @@
+ 	unsigned int limit = READ_ONCE(rtw_usb_stall_ms);
+ 	struct rtw_usb_chip_txstate st;
+ 	const char *kind = NULL;
++	char epbuf[192];
+ 	int sub, done;
+ 	u32 sig;
+ 
+@@ -607,12 +763,13 @@
+ 		kind = "chip";
+ 
+ 	if (kind && !rtwusb->stall_kind) {
++		rtw_usb_ep_summary(rtwusb, epbuf, sizeof(epbuf));
+ 		rtwusb->stall_kind = kind;
+ 		rtwusb->stall_since = jiffies;
+ 		rtwusb->stall_events++;
+ 		rtw_warn(rtwdev,
+-			 "TX stall suspected (%s): bcn_last=%ums inflight=%d last_done=%ums txpause=0x%02x txpkt_empty=0x%04x txdma=0x%08x fifo=%08x,%08x,%08x,%08x,%08x txq=%u,%u,%u,%u tx_report_q=%u\n",
+-			 kind,
++			 "TX stall suspected (%s): ep=%s bcn_last=%ums inflight=%d last_done=%ums txpause=0x%02x txpkt_empty=0x%04x txdma=0x%08x fifo=%08x,%08x,%08x,%08x,%08x txq=%u,%u,%u,%u tx_report_q=%u\n",
++			 kind, epbuf,
+ 			 rtwdev->bcn_upd_last ?
+ 			 jiffies_to_msecs(jiffies - rtwdev->bcn_upd_last) : 0,
+ 			 sub - done,
+@@ -628,6 +785,8 @@
+ 		rtwusb->stall_kind = NULL;
+ 	}
+ 
++	rtw_usb_tx_recover_check(rtwusb);
++
+ out:
+ 	schedule_delayed_work(&rtwusb->stall_work, HZ);
+ }
+@@ -657,6 +816,12 @@
+ 			   st.txpause, st.txpkt_empty, st.txdma, st.fifo[0], st.fifo[1],
+ 			   st.fifo[2], st.fifo[3], st.fifo[4]);
+ 	}
++	{
++		char epbuf[192];
++
++		rtw_usb_ep_summary(rtwusb, epbuf, sizeof(epbuf));
++		seq_printf(m, " ep=%s recov=%u", epbuf, rtwusb->tx_recoveries);
++	}
+ 	seq_printf(m, " frozen=%ums stall=%s events=%u", rtwusb->chip_frozen_ms,
+ 		   rtwusb->stall_kind ? rtwusb->stall_kind : "no", rtwusb->stall_events);
+ 	seq_printf(m, " set_tim=%d bcn_full=%u bcn_tim=%u bcn_fail=%u bcn_last=%ums bcn_us=%u/%u\n",
+@@ -678,6 +843,10 @@
+ 		for (limit = 0; limit < 200; limit++) {
+ 			struct sk_buff_head *list = &rtwusb->tx_queue[i];
+ 
++			/* frames stay queued, recovery requeues this work */
++			if (READ_ONCE(rtwusb->tx_recovering))
++				return;
++
+ 			if (!rtw_usb_tx_agg_skb(rtwusb, list))
+ 				break;
+ 		}
+@@ -1281,6 +1450,7 @@
+ 
+ 	INIT_WORK(&rtwusb->tx_work, rtw_usb_tx_handler);
+ 	INIT_DELAYED_WORK(&rtwusb->stall_work, rtw_usb_stall_work);
++	rtw_usb_init_tx_anchors(rtwusb);
+ 	rtwusb->tx_last_done = jiffies;
+ 
+ 	return 0;

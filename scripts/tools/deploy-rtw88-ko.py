@@ -120,8 +120,11 @@ sleep 2
 rmmod rtw88_8822bu 2>/dev/null || true
 rmmod rtw88_usb 2>/dev/null || true
 sleep 1
-modprobe rtw88_usb
-modprobe rtw88_8822bu
+# Pass the options explicitly: modprobe here does not apply /etc/modules.d, and without
+# switch_usb_mode=0 the driver switches the stick to USB 3 mode, after which it no longer
+# enumerates behind the VirtualBox passthrough.
+insmod /lib/modules/6.12.112/rtw88_usb.ko switch_usb_mode=0
+insmod /lib/modules/6.12.112/rtw88_8822bu.ko
 sleep 2
 wifi up
 sleep 5

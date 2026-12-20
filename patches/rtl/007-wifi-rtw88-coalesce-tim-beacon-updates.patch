@@ -1,0 +1,207 @@
+From: OpenWrt-AP local debugging
+Subject: [PATCH] wifi: rtw88: count, coalesce and slim TIM driven beacon updates
+
+Every set_tim call queues update_beacon_work, which rebuilds and
+downloads all reserved pages, downloads the beacon a second time and
+sends the reserved page H2C. A power saving client changes its TIM bit
+many times per second, and while each download runs the driver
+reprograms FIFOPAGE_CTRL_2, CR and BCN_CTRL with data TX still flowing.
+
+Turn update_beacon_work into a delayed work. beacon_update_delay_ms
+(default 0, unchanged behaviour) lets TIM changes inside the window
+share one update. beacon_update_tim_only (default N) rewrites only the
+beacon in place when it still fits in front of the next reserved
+packet, and falls back to the full rebuild otherwise.
+
+Count set_tim calls, full and beacon only updates, failures and their
+duration, and show them in the rtw88_usb stats file and the stall
+monitor message.
+
+--- a/drivers/net/wireless/realtek/rtw88/main.h
++++ b/drivers/net/wireless/realtek/rtw88/main.h
+@@ -2084,7 +2084,7 @@
+ 	struct work_struct c2h_work;
+ 	struct work_struct ips_work;
+ 	struct work_struct fw_recovery_work;
+-	struct work_struct update_beacon_work;
++	struct delayed_work update_beacon_work;
+ 
+ 	/* used to protect txqs list */
+ 	spinlock_t txq_lock;
+@@ -2131,6 +2131,15 @@
+ 	struct led_classdev led_cdev;
+ 
+ 	/* hci related data, must be last */
++	/* beacon update statistics (debugging aid) */
++	atomic_t set_tim_calls;
++	u32 bcn_upd_full;
++	u32 bcn_upd_tim_only;
++	u32 bcn_upd_fail;
++	u32 bcn_upd_last_us;
++	u32 bcn_upd_max_us;
++	unsigned long bcn_upd_last;
++
+ 	u8 priv[] __aligned(sizeof(void *));
+ };
+ 
+--- a/drivers/net/wireless/realtek/rtw88/main.c
++++ b/drivers/net/wireless/realtek/rtw88/main.c
+@@ -1551,7 +1551,7 @@
+ 	mutex_unlock(&rtwdev->mutex);
+ 
+ 	cancel_work_sync(&rtwdev->c2h_work);
+-	cancel_work_sync(&rtwdev->update_beacon_work);
++	cancel_delayed_work_sync(&rtwdev->update_beacon_work);
+ 	cancel_delayed_work_sync(&rtwdev->watch_dog_work);
+ 	cancel_delayed_work_sync(&coex->bt_relink_work);
+ 	cancel_delayed_work_sync(&coex->bt_reenable_work);
+@@ -2157,7 +2157,7 @@
+ 	INIT_WORK(&rtwdev->c2h_work, rtw_c2h_work);
+ 	INIT_WORK(&rtwdev->ips_work, rtw_ips_work);
+ 	INIT_WORK(&rtwdev->fw_recovery_work, rtw_fw_recovery_work);
+-	INIT_WORK(&rtwdev->update_beacon_work, rtw_fw_update_beacon_work);
++	INIT_DELAYED_WORK(&rtwdev->update_beacon_work, rtw_fw_update_beacon_work);
+ 	INIT_WORK(&rtwdev->ba_work, rtw_txq_ba_work);
+ 	skb_queue_head_init(&rtwdev->c2h_queue);
+ 	skb_queue_head_init(&rtwdev->coex.queue);
+--- a/drivers/net/wireless/realtek/rtw88/mac80211.c
++++ b/drivers/net/wireless/realtek/rtw88/mac80211.c
+@@ -538,12 +538,22 @@
+ 	return 0;
+ }
+ 
++static unsigned int rtw_beacon_update_delay_ms;
++module_param_named(beacon_update_delay_ms, rtw_beacon_update_delay_ms, uint, 0644);
++MODULE_PARM_DESC(beacon_update_delay_ms,
++		 "Coalesce TIM driven beacon updates within this many ms (default: 0, update at once)");
++
+ static int rtw_ops_set_tim(struct ieee80211_hw *hw, struct ieee80211_sta *sta,
+ 			   bool set)
+ {
+ 	struct rtw_dev *rtwdev = hw->priv;
+ 
+-	ieee80211_queue_work(hw, &rtwdev->update_beacon_work);
++	atomic_inc(&rtwdev->set_tim_calls);
++	/* an already pending update is not moved, so TIM changes inside the
++	 * window share one reserved page download
++	 */
++	ieee80211_queue_delayed_work(hw, &rtwdev->update_beacon_work,
++				     msecs_to_jiffies(READ_ONCE(rtw_beacon_update_delay_ms)));
+ 
+ 	return 0;
+ }
+--- a/drivers/net/wireless/realtek/rtw88/fw.c
++++ b/drivers/net/wireless/realtek/rtw88/fw.c
+@@ -1794,14 +1794,77 @@
+ 	return ret;
+ }
+ 
++static bool rtw_beacon_update_tim_only;
++module_param_named(beacon_update_tim_only, rtw_beacon_update_tim_only, bool, 0644);
++MODULE_PARM_DESC(beacon_update_tim_only,
++		 "On TIM changes download only the beacon if it still fits its pages (default: N)");
++
++/* Rewrite only the beacon in place, which is what the second step of
++ * rtw_fw_download_rsvd_page() does anyway. Refuse if the beacon would grow
++ * into the page of the next reserved packet, the caller then rebuilds all.
++ */
++static int rtw_fw_update_beacon_only(struct rtw_dev *rtwdev)
++{
++	const struct rtw_chip_info *chip = rtwdev->chip;
++	struct rtw_rsvd_page *bcn, *next;
++	struct sk_buff *skb;
++	u32 pages, limit;
++	int ret;
++
++	bcn = list_first_entry_or_null(&rtwdev->rsvd_page_list,
++				       struct rtw_rsvd_page, build_list);
++	if (!bcn || bcn->type != RSVD_BEACON)
++		return -ENOENT;
++
++	if (list_is_last(&bcn->build_list, &rtwdev->rsvd_page_list)) {
++		limit = rtwdev->fifo.rsvd_drv_pg_num;
++	} else {
++		next = list_next_entry(bcn, build_list);
++		limit = next->page;
++	}
++
++	skb = rtw_get_rsvd_page_skb(rtwdev->hw, bcn);
++	if (!skb)
++		return -ENOMEM;
++
++	pages = rtw_len_to_page(skb->len + chip->tx_pkt_desc_sz, chip->page_size);
++	if (pages > limit) {
++		dev_kfree_skb(skb);
++		return -E2BIG;
++	}
++
++	ret = rtw_download_drv_rsvd_page(rtwdev, skb->data, skb->len);
++	dev_kfree_skb(skb);
++
++	return ret;
++}
++
+ void rtw_fw_update_beacon_work(struct work_struct *work)
+ {
+-	struct rtw_dev *rtwdev = container_of(work, struct rtw_dev,
++	struct rtw_dev *rtwdev = container_of(to_delayed_work(work),
++					      struct rtw_dev,
+ 					      update_beacon_work);
++	ktime_t start;
++	u32 us;
++	int ret;
+ 
+ 	mutex_lock(&rtwdev->mutex);
+-	rtw_fw_download_rsvd_page(rtwdev);
+-	rtw_send_rsvd_page_h2c(rtwdev);
++	start = ktime_get();
++	if (READ_ONCE(rtw_beacon_update_tim_only) &&
++	    !rtw_fw_update_beacon_only(rtwdev)) {
++		rtwdev->bcn_upd_tim_only++;
++	} else {
++		ret = rtw_fw_download_rsvd_page(rtwdev);
++		rtw_send_rsvd_page_h2c(rtwdev);
++		rtwdev->bcn_upd_full++;
++		if (ret)
++			rtwdev->bcn_upd_fail++;
++	}
++	us = ktime_us_delta(ktime_get(), start);
++	rtwdev->bcn_upd_last_us = us;
++	if (us > rtwdev->bcn_upd_max_us)
++		rtwdev->bcn_upd_max_us = us;
++	rtwdev->bcn_upd_last = jiffies;
+ 	mutex_unlock(&rtwdev->mutex);
+ }
+ 
+--- a/drivers/net/wireless/realtek/rtw88/usb.c
++++ b/drivers/net/wireless/realtek/rtw88/usb.c
+@@ -611,8 +611,11 @@
+ 		rtwusb->stall_since = jiffies;
+ 		rtwusb->stall_events++;
+ 		rtw_warn(rtwdev,
+-			 "TX stall suspected (%s): inflight=%d last_done=%ums txpause=0x%02x txpkt_empty=0x%04x txdma=0x%08x fifo=%08x,%08x,%08x,%08x,%08x txq=%u,%u,%u,%u tx_report_q=%u\n",
+-			 kind, sub - done,
++			 "TX stall suspected (%s): bcn_last=%ums inflight=%d last_done=%ums txpause=0x%02x txpkt_empty=0x%04x txdma=0x%08x fifo=%08x,%08x,%08x,%08x,%08x txq=%u,%u,%u,%u tx_report_q=%u\n",
++			 kind,
++			 rtwdev->bcn_upd_last ?
++			 jiffies_to_msecs(jiffies - rtwdev->bcn_upd_last) : 0,
++			 sub - done,
+ 			 jiffies_to_msecs(jiffies - READ_ONCE(rtwusb->tx_last_done)),
+ 			 st.txpause, st.txpkt_empty, st.txdma, st.fifo[0], st.fifo[1],
+ 			 st.fifo[2], st.fifo[3], st.fifo[4],
+@@ -654,8 +657,14 @@
+ 			   st.txpause, st.txpkt_empty, st.txdma, st.fifo[0], st.fifo[1],
+ 			   st.fifo[2], st.fifo[3], st.fifo[4]);
+ 	}
+-	seq_printf(m, " frozen=%ums stall=%s events=%u\n", rtwusb->chip_frozen_ms,
++	seq_printf(m, " frozen=%ums stall=%s events=%u", rtwusb->chip_frozen_ms,
+ 		   rtwusb->stall_kind ? rtwusb->stall_kind : "no", rtwusb->stall_events);
++	seq_printf(m, " set_tim=%d bcn_full=%u bcn_tim=%u bcn_fail=%u bcn_last=%ums bcn_us=%u/%u\n",
++		   atomic_read(&rtwdev->set_tim_calls), rtwdev->bcn_upd_full,
++		   rtwdev->bcn_upd_tim_only, rtwdev->bcn_upd_fail,
++		   rtwdev->bcn_upd_last ?
++		   jiffies_to_msecs(jiffies - rtwdev->bcn_upd_last) : 0,
++		   rtwdev->bcn_upd_last_us, rtwdev->bcn_upd_max_us);
+ 	return 0;
+ }
+ DEFINE_SHOW_ATTRIBUTE(rtw_usb_dbg_stats);

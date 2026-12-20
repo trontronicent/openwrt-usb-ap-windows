@@ -1,0 +1,32 @@
+From: OpenWrt-AP local debugging
+Subject: [PATCH] wifi: rtw88: add disable_tx_ampdu module parameter
+
+Debugging aid for silent TX stalls on RTL8822BU in AP mode while a
+power saving client is associated. With rtw88_core disable_tx_ampdu=1
+the driver never marks frames as A-MPDU and never starts a TX block ack
+session, so every frame goes out unaggregated. Default keeps the
+upstream behaviour.
+
+--- a/drivers/net/wireless/realtek/rtw88/tx.c	2026-12-19 19:00:00.222088614 +0100
++++ b/drivers/net/wireless/realtek/rtw88/tx.c	2026-12-19 19:00:00.232050730 +0100
+@@ -574,6 +574,10 @@
+ 	ieee80211_free_txskb(rtwdev->hw, skb);
+ }
+ 
++static bool rtw_disable_tx_ampdu;
++module_param_named(disable_tx_ampdu, rtw_disable_tx_ampdu, bool, 0644);
++MODULE_PARM_DESC(disable_tx_ampdu, "Never send TX frames as A-MPDU (debugging aid)");
++
+ static void rtw_txq_check_agg(struct rtw_dev *rtwdev,
+ 			      struct rtw_txq *rtwtxq,
+ 			      struct sk_buff *skb)
+@@ -582,6 +586,9 @@
+ 	struct ieee80211_tx_info *info;
+ 	struct rtw_sta_info *si;
+ 
++	if (rtw_disable_tx_ampdu)
++		return;
++
+ 	if (test_bit(RTW_TXQ_AMPDU, &rtwtxq->flags)) {
+ 		info = IEEE80211_SKB_CB(skb);
+ 		info->flags |= IEEE80211_TX_CTL_AMPDU;

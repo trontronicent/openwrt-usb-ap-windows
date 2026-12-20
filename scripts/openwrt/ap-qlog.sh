@@ -23,6 +23,8 @@ while :; do
       st=$(echo "$stinfo" | awk -v m="$mac" '$1==m{printf "inact=%s txp=%s rtr=%s fail=%s", $2, $3, $4, $5}')
       line="$line | ${mac#??:??:??:??:} ps=$ps q=$q $st"
     done
+    # Driver and chip TX state from the rtw88_usb stats patch (006), if loaded
+    [ -r /sys/kernel/debug/rtw88_usb/stats ] && line="$line | drv $(cat /sys/kernel/debug/rtw88_usb/stats)"
   else
     line="$(date +%H:%M:%S) no AP interface"
   fi
